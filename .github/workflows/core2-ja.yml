@@ -1,0 +1,142 @@
+# 非公式: M5Stack Core2 (v1.0) の日本語フォント入りファームウェアをビルドし、
+# このリポジトリの GitHub Pages に Web Flasher を公開する。
+# 公式のファイルは変更しない。Core2 用の設定とページの表示は、このワークフロー内で差し替える。
+
+name: Core2 Japanese web flasher
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core2-ja
+  cancel-in-progress: false
+
+env:
+  BOARD: muse-m5stack-core2
+  BOARD_NAME: M5Stack Core2 (v1.0) 日本語フォント版
+  # 最後の sdkconfig.muse-cjk が日本語フォント (GNU Unifont)
+  OVERLAYS: sdkconfig.defaults;devices/sdkconfig.muse;devices/sdkconfig.muse-m5stack-core2;devices/sdkconfig.muse-cjk
+
+jobs:
+  build:
+    name: Build Core2 with Japanese font
+    # 公式リポジトリに取り込まれても動かないようにする
+    if: github.repository != 'meta/muse-gadget-sdk' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      IDF_PATH: /home/runner/esp-idf
+      IDF_TOOLS_PATH: /home/runner/.espressif
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install build prerequisites
+        run: |
+          timeout 300 sudo apt-get update -qq
+          timeout 300 sudo apt-get install -y -qq --no-install-recommends ccache flex bison gperf ninja-build > /dev/null
+
+      # 公式ワークフローと同じ ESP-IDF を使う (公式の更新にも追従する)
+      - name: Read the ESP-IDF version
+        id: idf
+        run: |
+          version=$(sed -nE 's/^  IDF_VERSION: (v[0-9.]+)$/\1/p' .github/workflows/esp32.yml)
+          commit=$(sed -nE 's/^  IDF_COMMIT: ([0-9a-f]{40})$/\1/p' .github/workflows/esp32.yml)
+          [ -n "$version" ] && [ -n "$commit" ] || { echo "::error::ESP-IDF version not found in esp32.yml"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - name: Cache ESP-IDF
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache
+        with:
+          path: |
+            /home/runner/esp-idf
+            /home/runner/.espressif
+          key: core2-ja-idf-${{ steps.idf.outputs.commit }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/esp32/setup_idf.sh') }}
+
+      - name: Set up ESP-IDF
+        env:
+          VERSION: ${{ steps.idf.outputs.version }}
+          COMMIT: ${{ steps.idf.outputs.commit }}
+        run: .github/esp32/setup_idf.sh "$VERSION" "$COMMIT" esp32
+
+      - name: Save ESP-IDF
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            /home/runner/esp-idf
+            /home/runner/.espressif
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      # アプリが 4 MB の領域に収まらなければ、ビルドが失敗する
+      - name: Build
+        working-directory: esp32
+        run: |
+          . "$IDF_PATH/export.sh" > /dev/null
+          idf.py -B build -DIDF_TARGET=esp32 -DSDKCONFIG=build/sdkconfig -DSDKCONFIG_DEFAULTS="$OVERLAYS" build
+          grep -qx 'CONFIG_MUSE_CJK_FONT=y' build/sdkconfig || { echo "::error::Japanese font is not enabled"; exit 1; }
+          python3 ../web-flasher/make_manifest.py build "../site/firmware/$BOARD" "Muse Gadget ($BOARD_NAME)"
+          ls -l build/*.bin | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Assemble the page
+        run: |
+          cp web-flasher/index.html web-flasher/*.js site/
+          mkdir site/vendor
+          cp -R web-flasher/vendor/esp-web-tools site/vendor/
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          boards = json.loads(Path("web-flasher/boards.json").read_text())
+          boards = [b for b in boards if b["board"] == os.environ["BOARD"]]
+          assert len(boards) == 1, "Core2 is not in boards.json"
+          boards[0]["name"] = os.environ["BOARD_NAME"]
+          Path("site/boards.json").write_text(json.dumps(boards, ensure_ascii=False, indent=2))
+
+          def replace(path, old, new):
+              text = path.read_text()
+              assert text.count(old) == 1, f"{path}: expected one {old!r}"
+              path.write_text(text.replace(old, new))
+
+          repo = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+          page = Path("site/index.html")
+          i18n = Path("site/i18n.js")
+          replace(page, "<title>Muse Gadget Web Flasher</title>", "<title>Muse Gadget Web Flasher (Unofficial, Core2 Japanese)</title>")
+          replace(page, 'id="commit" href="https://github.com/meta/muse-gadget-sdk"', f'id="commit" href="{repo}"')
+          replace(page, "    <noscript>\n", f'''    <p class="warning" lang="ja" style="margin-bottom:1rem"><strong>非公式版</strong>：<a href="{repo}">個人のフォーク</a>でビルドした、M5Stack Core2 (v1.0) 専用の日本語フォント入りファームウェアです。Metaの公式ページではありません。公式版は<a href="https://meta.github.io/muse-gadget-sdk/">こちら</a>。</p>
+              <p class="warning" lang="en" style="margin-bottom:1rem"><strong>Unofficial</strong>: a personal fork's build for the M5Stack Core2 (v1.0) with a Japanese font. Not Meta's page.</p>
+              <noscript>
+          ''')
+          replace(i18n, '"page.title": "Muse Gadget Web Flasher"', '"page.title": "Muse Gadget Web Flasher (Unofficial, Core2 Japanese)"')
+          replace(i18n, '"page.title": "Muse Gadget Webフラッシャー"', '"page.title": "Muse Gadget Webフラッシャー（非公式・Core2日本語版）"')
+          replace(i18n, '"page.title": "Gravador web do Muse Gadget"', '"page.title": "Gravador web do Muse Gadget (não oficial, Core2 japonês)"')
+          PY
+          python3 web-flasher/stamp_modules.py site "$GITHUB_SHA"
+          echo "{\"commit\": \"$GITHUB_SHA\"}" > site/build.json
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
